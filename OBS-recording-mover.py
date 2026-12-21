@@ -1,18 +1,64 @@
 #!/usr/bin/env python3
 
-import os
-import time
-import json
-import shutil
 import argparse
-import threading
-import subprocess
 import contextlib
 import io
-from collections import defaultdict
+import json
+import os
 import platform
-import obsws_python as obs
-import pywinctl
+import re
+import shutil
+import subprocess
+import threading
+import time
+from collections import defaultdict
+
+try:
+    import obsws_python as obs
+except ImportError:
+    obs = None
+
+try:
+    import pywinctl
+except Exception:
+    pywinctl = None
+
+
+class Config:
+    def __init__(self, args, successful_sockets=None):
+        self.obs_host = args.host
+        self.obs_port = args.port
+        self.obs_password = args.password
+        self.password_from_environment = getattr(args, "password_from_environment", False)
+        self.destination_base = args.dest_base
+        self.track_interval = max(1, min(60, args.track_interval))
+        self.track_command = args.track_command
+        self.check_track = args.check_track
+        self.path_translate = args.translate
+        self.shorthands = args.shorthand
+        self.keywords = args.keywords
+        self.words = args.words
+        self.successful_sockets = (
+            dict(successful_sockets) if isinstance(successful_sockets, dict) else {}
+        )
+
+    def to_dict(self):
+        config_dict = {
+            "host": self.obs_host,
+            "port": self.obs_port,
+            "dest_base": self.destination_base,
+            "track_interval": self.track_interval,
+            "track_command": self.track_command,
+            "translate": self.path_translate,
+            "shorthand": self.shorthands,
+            "keywords": self.keywords,
+            "words": self.words,
+            "successful_sockets": self.successful_sockets,
+        }
+        if not self.password_from_environment:
+            config_dict["password"] = self.obs_password
+        return config_dict
+
 
 # === Example for -T and -S ===
 # -T '{"/mnt/AufnahmeSpeicher": "/home/smb/AufnahmeSpeicher/"}'
@@ -50,21 +96,30 @@ def load_config():
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
+                config = json.load(f)
+                return config if isinstance(config, dict) else {}
+        except (OSError, ValueError) as exc:
+            print(f"[WARN] Could not load config from '{CONFIG_PATH}': {exc}")
     return {}
 
 
 # Save config to disk
-def save_config(config):
+def save_config(config_dict):
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=4)
+    temporary_path = CONFIG_PATH + ".tmp"
+    try:
+        with open(temporary_path, "w", encoding="utf-8") as f:
+            json.dump(config_dict, f, indent=4)
+        if os.name != "nt":
+            os.chmod(temporary_path, 0o600)
+        os.replace(temporary_path, CONFIG_PATH)
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
 
 
 # Setup argument parser with config as default
-def setup_arg_parser(config_defaults):
+def setup_arg_parser(config_defaults, argv=None):
     parser = argparse.ArgumentParser(description="OBS Recording Mover")
 
     parser.add_argument(
@@ -83,7 +138,7 @@ def setup_arg_parser(config_defaults):
     parser.add_argument(
         "-p",
         "--password",
-        default=config_defaults.get("password", ""),
+        default=None,
         help="OBS WebSocket password",
     )
     parser.add_argument(
@@ -110,14 +165,74 @@ def setup_arg_parser(config_defaults):
         "--translate",
         type=str,
         default=config_defaults.get("translate", {}),
-        help="Path translation JSON string",
+        help="Path translation JSON string (replaces existing)",
+    )
+    parser.add_argument(
+        "--add-translate",
+        type=str,
+        help="Add path translation mappings (JSON string)",
+    )
+    parser.add_argument(
+        "--remove-translate",
+        type=str,
+        nargs="+",
+        help="Remove path translation keys",
     )
     parser.add_argument(
         "-S",
         "--shorthand",
         type=str,
         default=config_defaults.get("shorthand", {}),
-        help="Shorthand mapping JSON string",
+        help="Shorthand mapping JSON string (replaces existing)",
+    )
+    parser.add_argument(
+        "--add-shorthand",
+        type=str,
+        help="Add shorthand mappings (JSON string)",
+    )
+    parser.add_argument(
+        "--remove-shorthand",
+        type=str,
+        nargs="+",
+        help="Remove shorthand keys",
+    )
+    parser.add_argument(
+        "-K",
+        "--keywords",
+        type=str,
+        default=config_defaults.get("keywords", []),
+        help="Irrelevant keywords JSON array (replaces existing)",
+    )
+    parser.add_argument(
+        "--add-keyword",
+        type=str,
+        nargs="+",
+        help="Add keywords to filter (substring match)",
+    )
+    parser.add_argument(
+        "--remove-keyword",
+        type=str,
+        nargs="+",
+        help="Remove keywords from filter",
+    )
+    parser.add_argument(
+        "-W",
+        "--words",
+        type=str,
+        default=config_defaults.get("words", []),
+        help="Exact words to remove JSON array (replaces existing)",
+    )
+    parser.add_argument(
+        "--add-word",
+        type=str,
+        nargs="+",
+        help="Add words to remove (exact match)",
+    )
+    parser.add_argument(
+        "--remove-word",
+        type=str,
+        nargs="+",
+        help="Remove words from filter",
     )
     parser.add_argument(
         "-C",
@@ -126,19 +241,24 @@ def setup_arg_parser(config_defaults):
         help="Only Check what window would be tracked and the sanitized title",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.password is None:
+        environment_password = os.getenv("OBS_WEBSOCKET_PASSWORD", "")
+        args.password = environment_password or config_defaults.get("password", "")
+        args.password_from_environment = bool(environment_password)
+    else:
+        args.password_from_environment = False
     return args
 
 
-# Shared state
-recording_active = False
-latest_output_path = None
-window_focus_times = defaultdict(float)
-focus_thread = None
-stop_focus_thread = False
-last_output_active = None
-latest_output_paths = []
-last_output_paths = []
+class RuntimeState:
+    def __init__(self):
+        self.window_focus_times = defaultdict(float)
+        self.focus_thread = None
+        self.stop_focus_thread = threading.Event()
+        self.last_output_active = None
+        self.latest_output_paths = []
+        self.last_output_paths = []
 
 
 def get_focused_window_title():
@@ -146,151 +266,179 @@ def get_focused_window_title():
     return win.title if win else "Desktop"
 
 
-def extract_relevant_title(title: str) -> str:
+def extract_relevant_title(title: str, keywords: list, words: list) -> str:
     # Normalize separators
-    title = title.replace("—", "-").strip()
+    title = str(title or "").replace("—", "-").strip()
+    keywords = keywords or []
+    words = words or []
 
     # Split by dash and clean parts
     parts = [p.strip() for p in title.split("-") if p.strip()]
 
     # If nothing to process, return as-is
     if parts:
-        # Words to ignore
-        irrelevant_keywords = [
-            "vulkan",
-            "direct3d",
-            "opengl",
-            "metal",
-            "dx12",
-            "dx11",
-            "dx9",
-        ]
-
-        # Pop last entriey if irrelevant (case-insensitive)
+        # Check last entry against keywords (substring match, case-insensitive)
         last = parts[-1].lower().replace(" ", "")
-        for kw in irrelevant_keywords:
-            if kw in last and len(last) < len(kw) + 6:
+        for kw in keywords:
+            kw_lower = kw.lower()
+            if kw_lower in last and len(last) < len(kw_lower) + 6:
                 parts.pop()
+                break
 
     if parts:
         # Take the last list item (usually main title)
         chosen = parts[-1].strip()
-
-        # If it's a path, use the last folder
-        if "/" in chosen or "\\" in chosen:
-            chosen = os.path.basename(chosen.rstrip("/\\")) or chosen
     else:
         chosen = title
 
+    # Remove exact word matches (case-insensitive)
+    for word in words:
+        if word:
+            pattern = re.compile(r"\b{}\b".format(re.escape(str(word))), re.IGNORECASE)
+            chosen = pattern.sub(" ", chosen)
+
     # Final cleanup: remove stray punctuation and collapse spaces
-    chosen = "".join(ch for ch in chosen if ch.isalnum() or ch in " _-").strip()
+    cleaned = []
+    for ch in chosen:
+        if ch.isalnum() or ch in " _-":
+            cleaned.append(ch)
+        else:
+            cleaned.append(" ")  # <-- insert space for invalid chars
+
+    chosen = "".join(cleaned).strip()
+
+    # Collapse whitespace into single '-' separators
     chosen = "-".join(chosen.split())
 
     return chosen
 
 
-def window_tracker():
-    if not CHECK_TRACK:
+def safe_folder_name(title: str) -> str:
+    name = "".join(
+        char if char.isalnum() or char in " _-" else " " for char in str(title or "")
+    )
+    name = "-".join(name.split()).strip(" .-") or "Unknown"
+    # Stay comfortably below common per-component filesystem byte limits.
+    while len(name.encode("utf-8")) > 180:
+        name = name[:-1]
+    return name.rstrip(" .-") or "Unknown"
+
+
+def window_tracker(config, state):
+    if not config.check_track:
         print("[INFO] Window tracking started.\n")
     else:
-        wait_print_cyle = 5
+        wait_print_cycle = 5
         print(
-            f"[INFO] Printing titles and times for track check with min print intervall {wait_print_cyle}s.\n"
+            f"[INFO] Printing titles and times for track check with minimum interval {wait_print_cycle}s.\n"
         )
 
     last_title = None
-    except_msg = None
-    last_except = None
-    print_cyle = {}
+    last_error = None
+    print_cycle = {}
+    last_time = time.monotonic()
 
-    last_time = time.time()
-
-    while not stop_focus_thread:
-        if TRACK_COMMAND:
-            result = subprocess.run(
-                TRACK_COMMAND, shell=True, capture_output=True, text=True
-            )
-            if result.returncode == 0:
-                current_title = result.stdout or "Desktop"
-            else:
-                current_title = "Desktop"
-                except_msg = f"Window title command, results in errorcode {result.returncode} with message: {result.stdout} {result.stderr}"
-                if except_msg != last_except:
-                    print(except_msg)
-                last_except = except_msg
-        else:
-            try:
-                current_title = get_focused_window_title()
-            except Exception as e:
-                current_title = "Desktop"
-                except_msg = f"Unable to get window title: {e}"
-                if except_msg != last_except:
-                    print(except_msg)
-                last_except = except_msg
-
-        now = time.time()
-
-        if last_title:
-            window_focus_times[last_title] += now - last_time
-
-        last_title = str(current_title)
-        last_time = float(now)
-        time.sleep(TRACK_INTERVAL)
-
-        if CHECK_TRACK:
-            if last_title.strip() and window_focus_times.get(last_title):
-                time_last = window_focus_times.get(last_title)
-                if print_cyle.get(last_title, 1) < time_last:
-                    print_cyle[last_title] = wait_print_cyle + print_cyle.get(
-                        last_title, 1
+    while not state.stop_focus_thread.is_set():
+        try:
+            if config.track_command:
+                result = subprocess.run(
+                    config.track_command,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        "Title command returned exit code {}".format(result.returncode)
                     )
-                    print("[INFO] Raw Title: " + last_title.strip())
-                    sanitize(last_title)
-                    print("[INFO] Active for secs: " + str(round(time_last, 2)))
-                    print()
+                current_title = result.stdout.strip() or "Desktop"
+            else:
+                current_title = get_focused_window_title()
+        except Exception as exc:
+            current_title = "Desktop"
+            error = str(exc)
+            if error != last_error:
+                print(f"[WARN] Window-title lookup failed: {error}")
+            last_error = error
+
+        now = time.monotonic()
+        if state.stop_focus_thread.is_set():
+            break
+        if last_title is not None:
+            state.window_focus_times[last_title] += max(0.0, now - last_time)
+
+        last_title = str(current_title).strip() or "Desktop"
+        last_time = now
+
+        if config.check_track and last_title.strip():
+            time_active = state.window_focus_times.get(last_title, 0.0)
+            if print_cycle.get(last_title, 1) < time_active:
+                print_cycle[last_title] = wait_print_cycle + print_cycle.get(
+                    last_title, 1
+                )
+                print("[INFO] Raw Title: " + last_title)
+                sanitize(last_title, config)
+                print("[INFO] Active for secs: " + str(round(time_active, 2)))
+                print()
+
+        if state.stop_focus_thread.wait(config.track_interval):
+            break
 
     # Final update
-    if last_title:
-        window_focus_times[last_title] += time.time() - last_time
+    if last_title is not None:
+        state.window_focus_times[last_title] += max(0.0, time.monotonic() - last_time)
 
     print("[INFO] Window tracking stopped.")
 
 
-def sanitize(title: str) -> str:
-    cleaned = extract_relevant_title(title)
+def sanitize(title: str, config: Config) -> str:
+    cleaned = extract_relevant_title(title, config.keywords, config.words)
 
     if cleaned:
         print(f"[INFO] Sanitized Window Title: {cleaned}")
-    if SHORT_HANDS.get(cleaned):
-        cleaned = SHORT_HANDS.get(cleaned)
+    if config.shorthands.get(cleaned):
+        cleaned = config.shorthands[cleaned]
         print(f"[INFO] Found Short Hand Title: {cleaned}")
-    return cleaned
+    return safe_folder_name(cleaned)
 
 
-def path_translate(path: str) -> str:
+def path_translate(path: str, config: Config) -> str:
     norm_path = os.path.normpath(path)
-    for src_prefix, dst_prefix in PATH_TRANSLATE.items():
-        if norm_path.startswith(src_prefix):
-            # Use os.path.join to ensure correct separator
-            relative_part = os.path.relpath(norm_path, src_prefix)
-            p = os.path.join(dst_prefix, relative_part)
-            print(f"[INFO] Found Translatiton for: '{path}'")
-            print(f"[INFO] Translating to: '{p}'")
-            return p
+    path_key = os.path.normcase(norm_path)
+    for src_prefix, dst_prefix in config.path_translate.items():
+        if not isinstance(src_prefix, str) or not isinstance(dst_prefix, str):
+            continue
+        source_key = os.path.normcase(os.path.normpath(src_prefix))
+        try:
+            if os.path.commonpath((path_key, source_key)) != source_key:
+                continue
+        except ValueError:
+            continue
+        relative_part = os.path.relpath(norm_path, src_prefix)
+        translated = os.path.normpath(os.path.join(dst_prefix, relative_part))
+        print(f"[INFO] Found Translation for: '{path}'")
+        print(f"[INFO] Translating to: '{translated}'")
+        return translated
 
     return path
 
 
-def move_recording(path, window_title):
-    path = path_translate(path)
+def move_recording(path, window_title, config: Config):
+    path = path_translate(path, config)
+    if path and not os.path.isfile(path):
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not os.path.isfile(path):
+            time.sleep(0.1)
 
-    if not path or not os.path.exists(path):
+    if not path or not os.path.isfile(path):
         print(f"[ERROR] Recording file not found: '{path}'")
-        return
+        return None
 
-    sanitized_title = sanitize(window_title)
+    sanitized_title = sanitize(window_title, config)
     target_dir = os.path.abspath(
-        os.path.join(os.path.dirname(path), DESTINATION_BASE, sanitized_title)
+        os.path.join(os.path.dirname(path), config.destination_base, sanitized_title)
     )
     os.makedirs(target_dir, exist_ok=True)
 
@@ -298,78 +446,90 @@ def move_recording(path, window_title):
     dest_path = os.path.join(target_dir, filename)
 
     try:
+        if os.path.abspath(path) == os.path.abspath(dest_path):
+            return dest_path
+        if os.path.lexists(dest_path):
+            stem, extension = os.path.splitext(filename)
+            suffix = 1
+            while True:
+                candidate = os.path.join(
+                    target_dir, "{} ({}){}".format(stem, suffix, extension)
+                )
+                if not os.path.lexists(candidate):
+                    dest_path = candidate
+                    break
+                suffix += 1
         shutil.move(path, dest_path)
         print(f"[INFO] Recording moved to: '{dest_path}'")
+        return dest_path
     except Exception as e:
         print(f"[ERROR] Failed to move recording: {e}")
+        return None
 
 
-def add_files(path):
-    global latest_output_paths, last_output_paths
+def add_files(path, state):
     if (
         path
         and isinstance(path, str)
-        and path not in latest_output_paths
-        and path not in last_output_paths
+        and path not in state.latest_output_paths
+        and path not in state.last_output_paths
     ):
-        latest_output_paths.append(path)
+        state.latest_output_paths.append(path)
         print(f"[INFO] OBS Recording file path added: '{path}'")
 
 
 # === OBS EVENT HANDLERS ===
 
 
-def on_record_file_changed(data):
-    try:
-        add_files(data.new_output_path)
-    except Exception as e:
-        add_files(data.output_path)
+def on_record_file_changed(data, state):
+    path = getattr(data, "new_output_path", None) or getattr(data, "output_path", None)
+    add_files(path, state)
 
 
-def on_record_state_changed(data):
-    global recording_active, focus_thread, stop_focus_thread
-    global last_output_active, window_focus_times
-    global latest_output_paths, last_output_paths
-
+def on_record_state_changed(data, config, state):
     output_active = data.output_active
-    add_files(data.output_path)
+    add_files(getattr(data, "output_path", None), state)
 
-    p = data.output_state
-    if output_active == last_output_active or p in [
+    output_state = getattr(data, "output_state", "")
+    if output_active == state.last_output_active or output_state in [
         "OBS_WEBSOCKET_OUTPUT_RESUMED",
         "OBS_WEBSOCKET_OUTPUT_PAUSED",
     ]:
         return  # Avoid triggering on pause/resume
 
-    last_output_active = output_active
+    state.last_output_active = output_active
 
     if output_active:
         print("[OBS] Recording started.")
-        recording_active = True
-        window_focus_times.clear()
-        stop_focus_thread = False
-        focus_thread = threading.Thread(target=window_tracker, daemon=True)
-        focus_thread.start()
+        state.window_focus_times.clear()
+        state.stop_focus_thread = threading.Event()
+        state.focus_thread = threading.Thread(
+            target=window_tracker, args=(config, state), daemon=True
+        )
+        state.focus_thread.start()
     else:
         print("[OBS] Recording stopped.")
-        recording_active = False
-        stop_focus_thread = True
-        if focus_thread:
-            focus_thread.join()
+        state.stop_focus_thread.set()
+        if state.focus_thread:
+            state.focus_thread.join(timeout=4)
+            if state.focus_thread.is_alive():
+                print("[WARN] Window tracking did not stop promptly.")
 
-        if latest_output_paths:
-            if window_focus_times:
-                dominant_window = max(window_focus_times.items(), key=lambda x: x[1])[0]
+        if state.latest_output_paths:
+            if state.window_focus_times:
+                dominant_window = max(
+                    state.window_focus_times.items(), key=lambda x: x[1]
+                )[0]
                 print(f"[INFO] Dominant window: {dominant_window}")
             else:
                 dominant_window = "Unknown"
                 print("[WARN] No window activity tracked.")
 
-            for latest_output_path in latest_output_paths:
-                move_recording(latest_output_path, dominant_window)
+            for output_path in state.latest_output_paths:
+                move_recording(output_path, dominant_window, config)
 
-            last_output_paths = list(latest_output_paths)
-            latest_output_paths = []
+            state.last_output_paths = list(state.latest_output_paths)
+            state.latest_output_paths = []
         else:
             print("[WARN] No output path recorded from OBS.")
 
@@ -377,106 +537,176 @@ def on_record_state_changed(data):
 # === MAIN ===
 
 
-def main():
-    global OBS_HOST, OBS_PORT, OBS_PASSWORD, DESTINATION_BASE
-    global TRACK_INTERVAL, TRACK_COMMAND, CHECK_TRACK
-    global PATH_TRANSLATE, SHORT_HANDS
+def handle_config_section(
+    args, config_defaults, section_name, default_value, is_list=False
+):
+    """
+    Handles loading, adding, and removing configuration items for a specific section.
+    """
+    current_value = getattr(args, section_name)
 
+    if not current_value:
+        current_value = config_defaults.get(section_name, default_value)
+
+    if isinstance(current_value, str):
+        try:
+            current_value = json.loads(current_value)
+        except json.JSONDecodeError as e:
+            print(f"[WARN] Could not parse --{section_name}: {e}")
+            current_value = default_value if is_list else {}
+
+    if is_list:
+        if not isinstance(current_value, list):
+            current_value = default_value
+        current_value = list(current_value)
+    else:
+        if not isinstance(current_value, dict):
+            current_value = {}
+
+    # Add mappings/items
+    add_arg_name = {
+        "keywords": "add_keyword",
+        "words": "add_word",
+    }.get(section_name, f"add_{section_name.replace('-', '_')}")
+    if hasattr(args, add_arg_name) and getattr(args, add_arg_name):
+        add_items = getattr(args, add_arg_name)
+        if is_list:
+            for item in add_items:
+                if item not in current_value:
+                    current_value.append(item)
+                    print(f"[INFO] Added {section_name} item: {item}")
+        else:
+            try:
+                add_mappings = json.loads(add_items)
+                if isinstance(add_mappings, dict):
+                    current_value.update(add_mappings)
+                    print(f"[INFO] Added {section_name} mappings: {add_mappings}")
+            except json.JSONDecodeError as e:
+                print(f"[WARN] Could not parse --{add_arg_name}: {e}")
+
+    # Remove mappings/items
+    remove_arg_name = {
+        "keywords": "remove_keyword",
+        "words": "remove_word",
+    }.get(section_name, f"remove_{section_name.replace('-', '_')}")
+    if hasattr(args, remove_arg_name) and getattr(args, remove_arg_name):
+        remove_items = getattr(args, remove_arg_name)
+        for item in remove_items:
+            if is_list:
+                if item in current_value:
+                    current_value.remove(item)
+                    print(f"[INFO] Removed {section_name} item: {item}")
+            else:
+                if item in current_value:
+                    del current_value[item]
+                    print(f"[INFO] Removed {section_name} key: {item}")
+
+    setattr(args, section_name, current_value)
+    return current_value
+
+
+def connect_to_obs(config, state):
+    if obs is None:
+        print("[ERROR] obsws-python is not installed.")
+        return None
+
+    host_string = f"{config.obs_host}:{config.obs_port}"
+    previously_connected = bool(config.successful_sockets.get(host_string))
+    wait_message_printed = False
+
+    while True:
+        client = None
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                client = obs.EventClient(
+                    host=config.obs_host,
+                    port=config.obs_port,
+                    password=config.obs_password,
+                )
+            client.callback.register(
+                lambda event: on_record_file_changed(event, state)
+            )
+            client.callback.register(
+                lambda event: on_record_state_changed(event, config, state)
+            )
+            print("[INFO] Connected to OBS.")
+            config.successful_sockets[host_string] = int(time.time())
+            try:
+                save_config(config.to_dict())
+            except OSError as exc:
+                print(f"[WARN] Could not save connection config: {exc}")
+            return client
+        except Exception as exc:
+            if client is not None:
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+            if not previously_connected:
+                print(f"[ERROR] Failed to connect to OBS WebSocket: {exc}")
+                return None
+            if not wait_message_printed:
+                print("[INFO] OBS not running, waiting for OBS to become available...")
+                wait_message_printed = True
+            time.sleep(2)
+
+
+def main(argv=None):
     config_defaults = load_config()
-    args = setup_arg_parser(config_defaults)
+    args = setup_arg_parser(config_defaults, argv)
 
-    # Load translate map
-    if not args.translate:
-        args.translate = {}
+    # === Handle TRANSLATE ===
+    handle_config_section(args, config_defaults, "translate", {})
 
-    try:
-        if not isinstance(args.translate, dict):
-            args.translate = json.loads(args.translate)
-    except Exception as e:
-        print(f"[WARN] Could not parse --translate: {e}")
-        args.translate = {}
+    # === Handle SHORTHAND ===
+    handle_config_section(args, config_defaults, "shorthand", {})
 
-    PATH_TRANSLATE = args.translate
-
-    # Load shorthand map
-    if not args.shorthand:
-        args.shorthand = {}
-
-    try:
-        if not isinstance(args.shorthand, dict):
-            args.shorthand = json.loads(args.shorthand)
-    except Exception as e:
-        print(f"[WARN] Could not parse --shorthand: {e}")
-        args.shorthand = {}
-
-    SHORT_HANDS = args.shorthand
-    #  config_defaults["successful_sockets"][host_string] = int(time.time())
-    save_config(
-        vars(args)
-        | {"successful_sockets": config_defaults.setdefault("successful_sockets", {})}
+    # === Handle KEYWORDS ===
+    default_keywords = [
+        "vulkan",
+        "direct3d",
+        "opengl",
+        "metal",
+        "dx12",
+        "dx11",
+        "dx9",
+    ]
+    handle_config_section(
+        args, config_defaults, "keywords", default_keywords, is_list=True
     )
 
-    OBS_HOST = args.host
-    OBS_PORT = args.port
-    OBS_PASSWORD = args.password
-    DESTINATION_BASE = args.dest_base
-    TRACK_INTERVAL = args.track_interval
-    TRACK_COMMAND = args.track_command
-    CHECK_TRACK = args.check_track
+    # === Handle WORDS ===
+    default_words = ["dvd", "windows", "english"]
+    handle_config_section(args, config_defaults, "words", default_words, is_list=True)
 
-    if CHECK_TRACK:
-        stop_focus_thread = False
+    # Create config object
+    config = Config(
+        args, successful_sockets=config_defaults.get("successful_sockets", {})
+    )
+
+    # Save updated config
+    save_config(config.to_dict())
+
+    if config.check_track:
+        state = RuntimeState()
         print("\n[INFO] Running in Tracking Only Mode.")
         print("[INFO] Close with Ctrl+c\n")
         try:
-            window_tracker()
+            window_tracker(config, state)
         except KeyboardInterrupt:
             print("\n[Info] Stopping Tracking")
         except Exception as e:
             print(f"\n[Warn] Window Tracking error: {e}")
         finally:
-            print("\n[INFO] Exiting (Tracking Only Mode).")
-        return
+            state.stop_focus_thread.set()
+            print("\n[INFO] Exiting (Tracking Only Mode).\n")
+        return 0
 
     print("[INFO] Connecting to OBS WebSocket...")
-
-    successful_sockets = config_defaults.setdefault("successful_sockets", {})
-    host_string = f"{OBS_HOST}:{OBS_PORT}"
-    last_success = successful_sockets.setdefault(host_string, None)
-    cl_evt = None
-    wait_message_printed = False
-
-    while True:
-        try:
-            # suppress any traceback printed to stderr
-            with contextlib.redirect_stderr(io.StringIO()):
-                cl_evt = obs.EventClient(
-                    host=OBS_HOST, port=OBS_PORT, password=OBS_PASSWORD
-                )
-
-            cl_evt.callback.register(on_record_file_changed)
-            cl_evt.callback.register(on_record_state_changed)
-
-            print("[INFO] Connected to OBS.")
-
-            # Save successful connection info
-            config_defaults["successful_sockets"][host_string] = int(time.time())
-            save_config(config_defaults)
-            break
-
-        except Exception:
-            if last_success:
-                if not wait_message_printed:
-                    print(
-                        "[INFO] OBS not running, waiting for OBS to become available..."
-                    )
-                    wait_message_printed = True
-                time.sleep(2)
-                continue
-            else:
-                print("[ERROR] Failed to connect to OBS WebSocket.")
-                cl_evt = None
-                break
+    state = RuntimeState()
+    cl_evt = connect_to_obs(config, state)
+    if cl_evt is None:
+        return 1
 
     # Now listen normally
     try:
@@ -487,13 +717,16 @@ def main():
     except KeyboardInterrupt:
         print("\n[INFO] Exiting.")
     finally:
-        stop_focus_thread = True
+        state.stop_focus_thread.set()
+        if state.focus_thread:
+            state.focus_thread.join(timeout=4)
         if cl_evt:
             try:
                 cl_evt.disconnect()
             except Exception:
                 pass
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
