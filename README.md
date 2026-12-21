@@ -110,13 +110,21 @@ title; it does not expose OBS controls or other remote commands. No recording
 folder share is needed because OBS moves its local recording files; only title
 data crosses the network.
 
-Install `pywinctl` for the default title lookup, or supply a custom
-`--track-command`:
+The helper creates a local virtual environment, installs `pywinctl` if needed,
+and forwards arguments to the companion:
 
+**Linux / macOS:**
 ```bash
-python -m pip install pywinctl
-python window_title_companion.py
+./window_title_companion.sh
 ```
+
+**Windows:**
+```bat
+window_title_companion.bat
+```
+
+For Wayland or another custom title source, pass `--track-command` to either
+helper as described below.
 
 By default, the server listens on `127.0.0.1:8765` and is reachable only from
 that same PC. For a second PC, explicitly bind to a LAN interface and configure
