@@ -1,6 +1,8 @@
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import obs_recording_mover as mover_module
 
@@ -105,6 +107,34 @@ class RecordingMoverTests(unittest.TestCase):
         )
         mover.companion_url = "http://127.0.0.1:1"
         self.assertEqual(mover.get_window_title(), "Local Game")
+
+    def test_app_name_checkbox_selects_the_second_local_command(self):
+        mover = mover_module.RecordingMover()
+        mover.update_settings(
+            {
+                "use_app_name": True,
+                "app_name_command": "print-process-name",
+                "track_command": "print-window-title",
+            }
+        )
+        result = SimpleNamespace(returncode=0, stdout="game-binary\n")
+
+        with mock.patch.object(mover_module.subprocess, "run", return_value=result) as run:
+            self.assertEqual(mover.get_window_title(), "game-binary")
+
+        self.assertEqual(run.call_args.args[0], "print-process-name")
+
+    def test_app_name_uses_pywinctl_window_process_name(self):
+        mover = mover_module.RecordingMover()
+        mover.use_app_name = True
+        active_window = SimpleNamespace(getAppName=lambda: "game-binary")
+
+        with mock.patch.object(
+            mover_module,
+            "pywinctl",
+            SimpleNamespace(getActiveWindow=lambda: active_window),
+        ):
+            self.assertEqual(mover.get_window_title(), "game-binary")
 
 
 if __name__ == "__main__":

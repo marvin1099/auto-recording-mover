@@ -34,12 +34,18 @@ Folder names are restricted to safe single path components. If a target folder
 already contains a recording with the same filename, the new file gets a
 numbered suffix instead of replacing the existing recording.
 
-The title source fallback order is:
+With **Use application/binary name instead of window title** turned off, the
+title source fallback order is:
 
 1. The companion, if configured and reachable.
 2. The configured local title command.
 3. `pywinctl`, if it is available in OBS's Python environment.
 4. `Desktop` if no local title source works.
+
+When the checkbox is on, the same source order is used for the active
+application's process/binary name. PyWinCtl reads it with `Window.getAppName()`;
+the optional **Local application-name command** setting provides a separate
+command for systems where PyWinCtl cannot retrieve it.
 
 The title command is useful on Wayland (for example,
 `kdotool getwindowname $(kdotool getactivewindow)`). It runs as a local shell
@@ -92,6 +98,8 @@ Script settings include:
 | Destination base | Relative destination directory beside the recording. |
 | Title polling interval | How often the active title is sampled while recording. |
 | Local title command | Optional command that prints the active title. |
+| Use application/binary name | Name recordings after the active process instead of its window title. |
+| Local application-name command | Optional separate command used when app-name mode is enabled. |
 | Companion URL / token | Optional companion base URL and bearer token. |
 | Path translation | Optional JSON map for recording paths needing translation. |
 | Title shorthand | JSON map from sanitized titles to shorter folder names. |
@@ -105,10 +113,10 @@ Path translation and shorthand values are JSON objects, for example
 
 Run [`window_title_companion.py`](window_title_companion.py) on the PC that runs
 the game, and install [`obs_recording_mover.py`](obs_recording_mover.py) in OBS
-on the streaming PC as in setup 1. The companion serves only the active window
-title; it does not expose OBS controls or other remote commands. No recording
-folder share is needed because OBS moves its local recording files; only title
-data crosses the network.
+on the streaming PC as in setup 1. The companion serves the active window title
+and process/binary name; it does not expose OBS controls or other remote
+commands. No recording folder share is needed because OBS moves its local
+recording files; only window/app names cross the network.
 
 The helper creates a local virtual environment, installs `pywinctl` if needed,
 and forwards arguments to the companion:
@@ -124,7 +132,17 @@ window_title_companion.bat
 ```
 
 For Wayland or another custom title source, pass `--track-command` to either
-helper as described below.
+helper as described below. To provide a separate app-name command to the
+companion, pass `--app-name-command`:
+
+```bash
+./window_title_companion.sh \
+  --app-name-command 'ps -p "$(kdotool getwindowpid "$(kdotool getactivewindow)")" -o comm='
+```
+
+The app-name command should print the process/binary name (for example,
+`firefox`), not the window title. It is only queried when the OBS script is set
+to use application/binary names.
 
 By default, the server listens on `127.0.0.1:8765` and is reachable only from
 that same PC. For a second PC, explicitly bind to a LAN interface and configure
@@ -155,9 +173,9 @@ not forward the token to another host. Non-loopback binds also require a token
 of at least 32 characters; the examples generate one with `secrets`.
 
 If the companion is missing, unreachable, or returns an invalid response, OBS
-falls back to the configured local title command and then `pywinctl`. This
-means the OBS script can still run by itself; for a remote game title, make
-sure the companion is reachable.
+falls back to the configured local command for the selected mode and then
+`pywinctl`. This means the OBS script can still run by itself; for a remote
+game title or app name, make sure the companion is reachable.
 
 On Wayland, a command can be used instead of `pywinctl`, for example:
 

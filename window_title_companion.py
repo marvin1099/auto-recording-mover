@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional read-only active-window title server for OBS Recording Mover."""
+"""Optional read-only window-title and app-name server for OBS Recording Mover."""
 
 import argparse
 import hmac
@@ -18,6 +18,7 @@ except Exception:
 
 
 ENDPOINT = "/v1/window-title"
+APP_NAME_ENDPOINT = "/v1/window-app-name"
 MAX_TITLE_LENGTH = 4096
 
 
@@ -32,8 +33,9 @@ def is_loopback_bind(host):
 
 
 class WindowTitleProvider:
-    def __init__(self, track_command=""):
+    def __init__(self, track_command="", app_name_command=""):
         self.track_command = str(track_command or "").strip()
+        self.app_name_command = str(app_name_command or "").strip()
         self._lock = threading.Lock()
 
     def get_title(self):
@@ -59,6 +61,35 @@ class WindowTitleProvider:
             title = (window.title if window else "") or "Desktop"
             return str(title).strip()[:MAX_TITLE_LENGTH] or "Desktop"
 
+    def get_app_name(self):
+        with self._lock:
+            if self.app_name_command:
+                result = subprocess.run(
+                    self.app_name_command,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    return result.stdout.strip()[:MAX_TITLE_LENGTH]
+                raise RuntimeError("Application-name command returned no name")
+
+            if pywinctl is None:
+                raise RuntimeError(
+                    "pywinctl is not installed; install it or set --app-name-command"
+                )
+            window = pywinctl.getActiveWindow()
+            if window is None:
+                return "Desktop"
+            get_app_name = getattr(window, "getAppName", None)
+            if callable(get_app_name):
+                app_name = get_app_name()
+            else:
+                get_app_name = getattr(pywinctl, "getAppName", None)
+                app_name = get_app_name() if callable(get_app_name) else ""
+            return str(app_name or "Desktop").strip()[:MAX_TITLE_LENGTH] or "Desktop"
 
 class TitleRequestHandler(http.server.BaseHTTPRequestHandler):
     server_version = "OBSRecordingMover/1"
@@ -80,7 +111,14 @@ class TitleRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path.split("?", 1)[0] != ENDPOINT:
+        endpoint = self.path.split("?", 1)[0]
+        if endpoint == ENDPOINT:
+            field = "title"
+            get_value = self.server.title_provider.get_title
+        elif endpoint == APP_NAME_ENDPOINT:
+            field = "app_name"
+            get_value = self.server.title_provider.get_app_name
+        else:
             self._send_json(404, {"error": "not_found"})
             return
 
@@ -99,11 +137,16 @@ class TitleRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
 
         try:
-            title = self.server.title_provider.get_title()
+            value = get_value()
         except Exception:
-            self._send_json(503, {"error": "title_unavailable"})
+            error = (
+                "app_name_unavailable"
+                if field == "app_name"
+                else "title_unavailable"
+            )
+            self._send_json(503, {"error": error})
             return
-        self._send_json(200, {"title": str(title)[:MAX_TITLE_LENGTH]})
+        self._send_json(200, {field: str(value)[:MAX_TITLE_LENGTH]})
 
 
 class TitleHTTPServer(http.server.ThreadingHTTPServer):
@@ -129,7 +172,7 @@ def create_server(host, port, title_provider, token=""):
 
 def build_argument_parser():
     parser = argparse.ArgumentParser(
-        description="Serve active window titles to the OBS Recording Mover script."
+        description="Serve active window titles and app names to the OBS script."
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: loopback)")
     parser.add_argument("--port", type=int, default=8765, help="HTTP port (default: 8765)")
@@ -143,6 +186,11 @@ def build_argument_parser():
         default="",
         help="Optional trusted command that prints the active window title",
     )
+    parser.add_argument(
+        "--app-name-command",
+        default="",
+        help="Optional trusted command that prints the active application's binary name",
+    )
     return parser
 
 
@@ -153,7 +201,7 @@ def main(argv=None):
         server = create_server(
             args.host,
             args.port,
-            WindowTitleProvider(args.track_command),
+            WindowTitleProvider(args.track_command, args.app_name_command),
             token=args.token,
         )
     except (OSError, ValueError) as exc:
@@ -161,12 +209,18 @@ def main(argv=None):
 
     if pywinctl is None and not args.track_command:
         print(
-            "Warning: pywinctl is unavailable; requests will return 503. "
+            "Warning: pywinctl is unavailable; title requests will return 503. "
             "Install pywinctl or use --track-command.",
             file=sys.stderr,
         )
+    if pywinctl is None and not args.app_name_command:
+        print(
+            "Warning: pywinctl is unavailable; app-name requests will return 503. "
+            "Install pywinctl or use --app-name-command.",
+            file=sys.stderr,
+        )
     print(
-        "Serving read-only window titles on http://{}:{}{}".format(
+        "Serving read-only window information on http://{}:{}{}".format(
             args.host, server.server_port, ENDPOINT
         )
     )

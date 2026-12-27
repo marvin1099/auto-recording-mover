@@ -2,7 +2,7 @@
 """OBS-native recording mover.
 
 Install this file from OBS Studio's Tools -> Scripts panel. It uses only Python's
-standard library; pywinctl is an optional local title source.
+standard library; pywinctl is an optional local title and app-name source.
 """
 
 import json
@@ -29,6 +29,7 @@ except Exception:
 DEFAULT_KEYWORDS = ["vulkan", "direct3d", "opengl", "metal", "dx12", "dx11", "dx9"]
 DEFAULT_WORDS = ["dvd", "windows", "english"]
 COMPANION_ENDPOINT = "/v1/window-title"
+COMPANION_APP_NAME_ENDPOINT = "/v1/window-app-name"
 MAX_COMPANION_RESPONSE = 16384
 
 
@@ -71,8 +72,8 @@ def safe_folder_name(title):
     return name or "Unknown"
 
 
-def companion_url(base_url):
-    """Build the title endpoint URL from a configured server base URL."""
+def companion_url(base_url, endpoint=COMPANION_ENDPOINT):
+    """Build a companion endpoint URL from its configured server base URL."""
     parsed = urlsplit(str(base_url or "").strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("Companion URL must start with http:// or https://")
@@ -82,7 +83,7 @@ def companion_url(base_url):
         (
             parsed.scheme,
             parsed.netloc,
-            parsed.path.rstrip("/") + COMPANION_ENDPOINT,
+            parsed.path.rstrip("/") + endpoint,
             "",
             "",
         )
@@ -96,9 +97,11 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def fetch_companion_title(base_url, token="", timeout=1.0):
-    """Read one authenticated title response from the optional companion."""
-    request = Request(companion_url(base_url), headers={"Accept": "application/json"})
+def _fetch_companion_value(base_url, token, timeout, endpoint, field):
+    value_label = "application name" if field == "app_name" else "title"
+    request = Request(
+        companion_url(base_url, endpoint), headers={"Accept": "application/json"}
+    )
     if token:
         request.add_header("Authorization", "Bearer " + str(token))
 
@@ -106,25 +109,43 @@ def fetch_companion_title(base_url, token="", timeout=1.0):
     try:
         response = opener.open(request, timeout=timeout)
     except Exception as exc:
-        raise RuntimeError("Companion title request failed") from exc
+        raise RuntimeError("Companion {} request failed".format(value_label)) from exc
 
     try:
         with response:
             payload = response.read(MAX_COMPANION_RESPONSE + 1)
     except Exception as exc:
-        raise RuntimeError("Companion title response could not be read") from exc
+        raise RuntimeError(
+            "Companion {} response could not be read".format(value_label)
+        ) from exc
     if len(payload) > MAX_COMPANION_RESPONSE:
         raise ValueError("Companion response is too large")
     try:
         data = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         raise ValueError("Companion returned invalid JSON") from exc
-    if not isinstance(data, dict) or not isinstance(data.get("title"), str):
-        raise ValueError("Companion response did not contain a title")
-    title = data["title"].strip()[:4096]
-    if not title:
-        raise ValueError("Companion returned an empty title")
-    return title
+    if not isinstance(data, dict) or not isinstance(data.get(field), str):
+        raise ValueError(
+            "Companion response did not contain {}".format(value_label)
+        )
+    value = data[field].strip()[:4096]
+    if not value:
+        raise ValueError("Companion returned an empty {}".format(value_label))
+    return value
+
+
+def fetch_companion_title(base_url, token="", timeout=1.0):
+    """Read one authenticated title response from the optional companion."""
+    return _fetch_companion_value(
+        base_url, token, timeout, COMPANION_ENDPOINT, "title"
+    )
+
+
+def fetch_companion_app_name(base_url, token="", timeout=1.0):
+    """Read one authenticated process-name response from the optional companion."""
+    return _fetch_companion_value(
+        base_url, token, timeout, COMPANION_APP_NAME_ENDPOINT, "app_name"
+    )
 
 
 def _read_setting(settings, name, default=""):
@@ -146,6 +167,17 @@ def _read_int_setting(settings, name, default):
     return int(obs.obs_data_get_int(settings, name))
 
 
+def _read_bool_setting(settings, name, default=False):
+    if isinstance(settings, dict):
+        value = settings.get(name, default)
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return bool(value)
+    if obs is None:
+        return default
+    return bool(obs.obs_data_get_bool(settings, name))
+
+
 def _parse_json_setting(value, expected_type, default, name, log):
     try:
         parsed = json.loads(value) if isinstance(value, str) else value
@@ -158,12 +190,17 @@ def _parse_json_setting(value, expected_type, default, name, log):
 
 
 class RecordingMover:
-    def __init__(self, obs_api=None, local_title_provider=None):
+    def __init__(
+        self, obs_api=None, local_title_provider=None, local_app_name_provider=None
+    ):
         self.obs_api = obs_api
         self.local_title_provider = local_title_provider
+        self.local_app_name_provider = local_app_name_provider
         self.destination_base = ".."
         self.track_interval = 1
         self.track_command = ""
+        self.use_app_name = False
+        self.app_name_command = ""
         self.companion_url = ""
         self.companion_token = ""
         self.path_translate = {}
@@ -183,6 +220,7 @@ class RecordingMover:
         self._move_threads = []
         self._remote_unavailable = False
         self._local_unavailable = False
+        self._local_app_name_unavailable = False
 
     def log(self, message, warning=False):
         if self.obs_api is None:
@@ -196,6 +234,10 @@ class RecordingMover:
             1, min(60, _read_int_setting(settings, "track_interval", 1))
         )
         self.track_command = str(_read_setting(settings, "track_command", "") or "").strip()
+        self.use_app_name = _read_bool_setting(settings, "use_app_name", False)
+        self.app_name_command = str(
+            _read_setting(settings, "app_name_command", "") or ""
+        ).strip()
         self.companion_url = str(_read_setting(settings, "companion_url", "") or "").strip()
         self.companion_token = str(_read_setting(settings, "companion_token", "") or "")
         self.path_translate = _parse_json_setting(
@@ -281,25 +323,77 @@ class RecordingMover:
 
         return "Desktop"
 
+    def _get_local_app_name(self):
+        if self.local_app_name_provider is not None:
+            app_name = self.local_app_name_provider()
+            return str(app_name or "Desktop").strip() or "Desktop"
+
+        if self.app_name_command:
+            try:
+                result = subprocess.run(
+                    self.app_name_command,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(2, self.track_interval + 1),
+                    check=False,
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    return result.stdout.strip()[:4096]
+                raise RuntimeError("Application-name command returned no name")
+            except Exception:
+                if not self._local_app_name_unavailable:
+                    self.log(
+                        "Local application-name command failed; trying pywinctl.",
+                        warning=True,
+                    )
+                    self._local_app_name_unavailable = True
+
+        if pywinctl is not None:
+            try:
+                window = pywinctl.getActiveWindow()
+                if window is None:
+                    return "Desktop"
+                get_app_name = getattr(window, "getAppName", None)
+                if callable(get_app_name):
+                    app_name = get_app_name()
+                else:
+                    get_app_name = getattr(pywinctl, "getAppName", None)
+                    app_name = get_app_name() if callable(get_app_name) else ""
+                return str(app_name or "Desktop").strip() or "Desktop"
+            except Exception:
+                if not self._local_app_name_unavailable:
+                    self.log(
+                        "Local application-name lookup failed.", warning=True
+                    )
+                    self._local_app_name_unavailable = True
+
+        return "Desktop"
+
     def get_window_title(self):
         if self.companion_url:
             try:
-                title = fetch_companion_title(
+                fetch_value = (
+                    fetch_companion_app_name
+                    if self.use_app_name
+                    else fetch_companion_title
+                )
+                value = fetch_value(
                     self.companion_url,
                     self.companion_token,
                     timeout=min(1.0, max(0.25, self.track_interval / 2.0)),
                 )
                 if self._remote_unavailable:
-                    self.log("Companion title tracking is available again.")
+                    self.log("Companion tracking is available again.")
                 self._remote_unavailable = False
-                return title
+                return value
             except (RuntimeError, ValueError) as exc:
                 if not self._remote_unavailable:
                     self.log(
-                        "{}; using local title tracking.".format(exc), warning=True
+                        "{}; using local tracking.".format(exc), warning=True
                     )
                 self._remote_unavailable = True
-        return self._get_local_title()
+        return self._get_local_app_name() if self.use_app_name else self._get_local_title()
 
     def _sample_title(self, now=None, title=None):
         now = time.monotonic() if now is None else now
@@ -395,7 +489,7 @@ class RecordingMover:
             try:
                 title = self.get_window_title()
             except Exception:
-                self.log("Window-title lookup failed; using Desktop.", warning=True)
+                self.log("Window/app-name lookup failed; using Desktop.", warning=True)
                 title = "Desktop"
             now = time.monotonic()
             with self._state_lock:
@@ -429,7 +523,7 @@ class RecordingMover:
                 if self.focus_times
                 else "Unknown"
             )
-        self.log("Recording stopped; dominant title: {}.".format(dominant_title))
+        self.log("Recording stopped; dominant name: {}.".format(dominant_title))
         if path:
             self._move_threads = [
                 thread for thread in self._move_threads if thread.is_alive()
@@ -541,7 +635,7 @@ _mover = None
 def script_description():
     return (
         "Moves each completed OBS recording into a folder named after its dominant "
-        "active-window title. The remote title companion is optional."
+        "active-window title or application name. The remote companion is optional."
     )
 
 
@@ -551,6 +645,8 @@ def script_defaults(settings):
     obs.obs_data_set_default_string(settings, "dest_base", "..")
     obs.obs_data_set_default_int(settings, "track_interval", 1)
     obs.obs_data_set_default_string(settings, "track_command", "")
+    obs.obs_data_set_default_bool(settings, "use_app_name", False)
+    obs.obs_data_set_default_string(settings, "app_name_command", "")
     obs.obs_data_set_default_string(settings, "companion_url", "")
     obs.obs_data_set_default_string(settings, "companion_token", "")
     obs.obs_data_set_default_string(settings, "translate", "{}")
@@ -573,6 +669,17 @@ def script_properties():
         properties,
         "track_command",
         "Local title command (optional)",
+        obs.OBS_TEXT_DEFAULT,
+    )
+    obs.obs_properties_add_bool(
+        properties,
+        "use_app_name",
+        "Use application/binary name instead of window title",
+    )
+    obs.obs_properties_add_text(
+        properties,
+        "app_name_command",
+        "Local application-name command (optional)",
         obs.OBS_TEXT_DEFAULT,
     )
     obs.obs_properties_add_text(

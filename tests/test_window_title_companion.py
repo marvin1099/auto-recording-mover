@@ -1,6 +1,8 @@
 import json
 import threading
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -14,6 +16,9 @@ class StubProvider:
 
     def get_title(self):
         return self.title
+
+    def get_app_name(self):
+        return "game-binary"
 
 
 class BrokenProvider:
@@ -39,6 +44,20 @@ class CompanionTests(unittest.TestCase):
             self.assertEqual(response.headers["Cache-Control"], "no-store")
             self.assertEqual(json.load(response), {"title": "Game Window"})
 
+    def test_companion_exposes_active_app_name_separately(self):
+        url = self.start_server().replace(companion.ENDPOINT, companion.APP_NAME_ENDPOINT)
+        with urlopen(url, timeout=2) as response:
+            self.assertEqual(json.load(response), {"app_name": "game-binary"})
+
+    def test_companion_app_name_command_is_used_when_configured(self):
+        provider = companion.WindowTitleProvider(app_name_command="print-app-name")
+        result = SimpleNamespace(returncode=0, stdout="game-binary\n")
+        with mock.patch.object(
+            companion.subprocess, "run", return_value=result
+        ) as run:
+            self.assertEqual(provider.get_app_name(), "game-binary")
+        self.assertEqual(run.call_args.args[0], "print-app-name")
+
     def test_token_is_required_for_authenticated_endpoint(self):
         url = self.start_server(token="local-secret")
         with self.assertRaises(HTTPError) as error:
@@ -56,6 +75,14 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(
             obs_recording_mover.fetch_companion_title(base_url, "local-secret"),
             "Game Window",
+        )
+
+    def test_obs_script_reads_app_name_from_authenticated_companion(self):
+        url = self.start_server(token="local-secret")
+        base_url = url.rsplit(companion.ENDPOINT, 1)[0]
+        self.assertEqual(
+            obs_recording_mover.fetch_companion_app_name(base_url, "local-secret"),
+            "game-binary",
         )
 
     def test_external_bind_requires_token(self):
