@@ -22,6 +22,8 @@ def make_config(**overrides):
         "dest_base": "..",
         "track_interval": 1,
         "track_command": "",
+        "use_app_name": False,
+        "app_name_command": "",
         "check_track": False,
         "translate": {},
         "shorthand": {},
@@ -92,6 +94,45 @@ class LegacyCLITests(unittest.TestCase):
     def test_track_interval_is_clamped_to_a_safe_range(self):
         config = make_config(track_interval=0)
         self.assertEqual(config.track_interval, 1)
+
+    def test_app_name_mode_and_command_are_configurable(self):
+        args = cli.setup_arg_parser(
+            {}, ["--use-app-name", "--app-name-command", "print-binary"]
+        )
+        config = cli.Config(args)
+        self.assertTrue(config.use_app_name)
+        self.assertEqual(config.app_name_command, "print-binary")
+        self.assertTrue(config.to_dict()["use_app_name"])
+        self.assertEqual(config.to_dict()["app_name_command"], "print-binary")
+
+        args = cli.setup_arg_parser({"use_app_name": True}, ["--use-window-title"])
+        self.assertFalse(args.use_app_name)
+
+    def test_pywinctl_app_name_lookup_uses_the_active_window(self):
+        active_window = SimpleNamespace(getAppName=lambda: "game-binary")
+        with mock.patch.object(
+            cli,
+            "pywinctl",
+            SimpleNamespace(getActiveWindow=lambda: active_window),
+        ):
+            self.assertEqual(cli.get_focused_window_app_name(), "game-binary")
+
+    def test_app_name_mode_uses_its_own_command(self):
+        config = make_config(
+            use_app_name=True,
+            track_command="print-window-title",
+            app_name_command="print-binary",
+        )
+        state = cli.RuntimeState()
+        state.stop_focus_thread = SimpleNamespace(
+            is_set=lambda: False, wait=lambda _interval: True
+        )
+        result = SimpleNamespace(returncode=0, stdout="game-binary\n")
+
+        with mock.patch.object(cli.subprocess, "run", return_value=result) as run:
+            cli.window_tracker(config, state)
+
+        self.assertEqual(run.call_args.args[0], "print-binary")
 
     def test_password_environment_variable_is_not_saved_to_config(self):
         with mock.patch.dict(os.environ, {"OBS_WEBSOCKET_PASSWORD": "from-env"}):

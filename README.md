@@ -195,10 +195,10 @@ it in **Tools → WebSocket Server Settings** and configure its password.
 If OBS and the CLI run on the same PC, no shared folder is needed. If they run
 on separate PCs, the CLI must be able to access the recording path reported by
 OBS—usually by mounting/sharing the recording folder—and `--translate` can map
-OBS's path to the CLI PC's mount path. The title source is local to the
-machine running the CLI, so running it on the gaming PC can track that PC's
-game window, but requires both OBS WebSocket access and recording-file access
-across the network.
+OBS's path to the CLI PC's mount path. The window/app-name source is local to
+the machine running the CLI, so running it on the gaming PC can track that
+PC's game window or process, but requires both OBS WebSocket access and
+recording-file access across the network.
 
 ```bash
 python OBS-recording-mover.py [options]
@@ -229,6 +229,9 @@ Its existing options include:
 | `-d`, `--dest_base` | Destination base directory (default `..`). |
 | `-t`, `--track_interval` | Window-title sampling interval in seconds. |
 | `-c`, `--track_command` | Custom local title command (useful on Wayland). |
+| `--use-app-name` | Name recordings after the active process/binary instead of its window title (default: title). |
+| `--use-window-title` | Switch back to window-title mode, including when app-name mode was saved in config. |
+| `--app-name-command` | Separate custom command for the active process/binary name; used only with `--use-app-name`. |
 | `-T`, `--translate` | JSON path-translation map. |
 | `--add-translate` / `--remove-translate` | Add or remove path mappings. |
 | `-S`, `--shorthand` | JSON map from sanitized titles to shorter names. |
@@ -247,6 +250,18 @@ python OBS-recording-mover.py -p REALOBSPASS \
   -S '{"Long-Random-Window-Title":"RandomVids"}' \
   -c 'kdotool getwindowname $(kdotool getactivewindow)'
 ```
+
+For app-name mode, PyWinCtl reads the active window's app name by default. To
+use a separate command instead, pass both options (the command is executed by
+the local shell, so only configure one you trust):
+
+```bash
+python OBS-recording-mover.py --use-app-name \
+  --app-name-command 'ps -p "$(kdotool getwindowpid "$(kdotool getactivewindow)")" -o comm='
+```
+
+Use `--use-window-title` to return to title mode after enabling app-name mode;
+the selected mode and both commands are saved in the CLI config.
 
 The CLI saves its options in the operating system's user config directory under
 `OBS-recording-mover`. On POSIX systems the config file is written with

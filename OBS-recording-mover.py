@@ -33,6 +33,8 @@ class Config:
         self.destination_base = args.dest_base
         self.track_interval = max(1, min(60, args.track_interval))
         self.track_command = args.track_command
+        self.use_app_name = getattr(args, "use_app_name", False)
+        self.app_name_command = getattr(args, "app_name_command", "")
         self.check_track = args.check_track
         self.path_translate = args.translate
         self.shorthands = args.shorthand
@@ -49,6 +51,8 @@ class Config:
             "dest_base": self.destination_base,
             "track_interval": self.track_interval,
             "track_command": self.track_command,
+            "use_app_name": self.use_app_name,
+            "app_name_command": self.app_name_command,
             "translate": self.path_translate,
             "shorthand": self.shorthands,
             "keywords": self.keywords,
@@ -161,6 +165,28 @@ def setup_arg_parser(config_defaults, argv=None):
         help="Set a window tracking command, so wayland users can still use window tracking",
     )
     parser.add_argument(
+        "--use-app-name",
+        "--use_app_name",
+        dest="use_app_name",
+        action="store_true",
+        default=config_defaults.get("use_app_name", False),
+        help="Name recordings after the active application's binary instead of its window title",
+    )
+    parser.add_argument(
+        "--use-window-title",
+        "--use_window_title",
+        dest="use_app_name",
+        action="store_false",
+        default=config_defaults.get("use_app_name", False),
+        help="Use the active window title (the default)",
+    )
+    parser.add_argument(
+        "--app-name-command",
+        "--app_name_command",
+        default=config_defaults.get("app_name_command", ""),
+        help="Set a separate command that prints the active application's binary name",
+    )
+    parser.add_argument(
         "-T",
         "--translate",
         type=str,
@@ -238,7 +264,7 @@ def setup_arg_parser(config_defaults, argv=None):
         "-C",
         "--check_track",
         action="store_true",
-        help="Only Check what window would be tracked and the sanitized title",
+        help="Only check the active window title/app name and sanitized folder name",
     )
 
     args = parser.parse_args(argv)
@@ -264,6 +290,22 @@ class RuntimeState:
 def get_focused_window_title():
     win = pywinctl.getActiveWindow()
     return win.title if win else "Desktop"
+
+
+def get_focused_window_app_name():
+    if pywinctl is None:
+        raise RuntimeError("pywinctl is not available")
+    win = pywinctl.getActiveWindow()
+    if win is None:
+        return "Desktop"
+
+    get_app_name = getattr(win, "getAppName", None)
+    if callable(get_app_name):
+        app_name = get_app_name()
+    else:
+        get_app_name = getattr(pywinctl, "getAppName", None)
+        app_name = get_app_name() if callable(get_app_name) else ""
+    return str(app_name or "").strip() or "Desktop"
 
 
 def extract_relevant_title(title: str, keywords: list, words: list) -> str:
@@ -326,11 +368,15 @@ def safe_folder_name(title: str) -> str:
 
 def window_tracker(config, state):
     if not config.check_track:
-        print("[INFO] Window tracking started.\n")
+        if config.use_app_name:
+            print("[INFO] Application-name tracking started.\n")
+        else:
+            print("[INFO] Window tracking started.\n")
     else:
         wait_print_cycle = 5
+        tracked_kind = "active app names" if config.use_app_name else "active window titles"
         print(
-            f"[INFO] Printing titles and times for track check with minimum interval {wait_print_cycle}s.\n"
+            f"[INFO] Printing {tracked_kind} and times for track check with minimum interval {wait_print_cycle}s.\n"
         )
 
     last_title = None
@@ -340,7 +386,25 @@ def window_tracker(config, state):
 
     while not state.stop_focus_thread.is_set():
         try:
-            if config.track_command:
+            if config.use_app_name and config.app_name_command:
+                result = subprocess.run(
+                    config.app_name_command,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        "Application-name command returned exit code {}".format(
+                            result.returncode
+                        )
+                    )
+                current_title = result.stdout.strip() or "Desktop"
+            elif config.use_app_name:
+                current_title = get_focused_window_app_name()
+            elif config.track_command:
                 result = subprocess.run(
                     config.track_command,
                     shell=True,
@@ -360,7 +424,10 @@ def window_tracker(config, state):
             current_title = "Desktop"
             error = str(exc)
             if error != last_error:
-                print(f"[WARN] Window-title lookup failed: {error}")
+                lookup_kind = (
+                    "application-name" if config.use_app_name else "window-title"
+                )
+                print(f"[WARN] {lookup_kind.capitalize()} lookup failed: {error}")
             last_error = error
 
         now = time.monotonic()
@@ -378,7 +445,8 @@ def window_tracker(config, state):
                 print_cycle[last_title] = wait_print_cycle + print_cycle.get(
                     last_title, 1
                 )
-                print("[INFO] Raw Title: " + last_title)
+                raw_kind = "App Name" if config.use_app_name else "Title"
+                print(f"[INFO] Raw {raw_kind}: {last_title}")
                 sanitize(last_title, config)
                 print("[INFO] Active for secs: " + str(round(time_active, 2)))
                 print()
@@ -390,14 +458,18 @@ def window_tracker(config, state):
     if last_title is not None:
         state.window_focus_times[last_title] += max(0.0, time.monotonic() - last_time)
 
-    print("[INFO] Window tracking stopped.")
+    if config.use_app_name:
+        print("[INFO] Application-name tracking stopped.")
+    else:
+        print("[INFO] Window tracking stopped.")
 
 
 def sanitize(title: str, config: Config) -> str:
     cleaned = extract_relevant_title(title, config.keywords, config.words)
 
     if cleaned:
-        print(f"[INFO] Sanitized Window Title: {cleaned}")
+        source_kind = "Application Name" if config.use_app_name else "Window Title"
+        print(f"[INFO] Sanitized {source_kind}: {cleaned}")
     if config.shorthands.get(cleaned):
         cleaned = config.shorthands[cleaned]
         print(f"[INFO] Found Short Hand Title: {cleaned}")
@@ -520,7 +592,10 @@ def on_record_state_changed(data, config, state):
                 dominant_window = max(
                     state.window_focus_times.items(), key=lambda x: x[1]
                 )[0]
-                print(f"[INFO] Dominant window: {dominant_window}")
+                dominant_kind = (
+                    "application name" if config.use_app_name else "window title"
+                )
+                print(f"[INFO] Dominant {dominant_kind}: {dominant_window}")
             else:
                 dominant_window = "Unknown"
                 print("[WARN] No window activity tracked.")
